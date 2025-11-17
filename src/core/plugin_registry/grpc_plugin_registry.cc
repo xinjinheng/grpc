@@ -58,6 +58,7 @@ extern void RegisterBackendMetricFilter(CoreConfiguration::Builder* builder);
 extern void RegisterSockaddrResolver(CoreConfiguration::Builder* builder);
 extern void RegisterFakeResolver(CoreConfiguration::Builder* builder);
 extern void RegisterPriorityLbPolicy(CoreConfiguration::Builder* builder);
+extern void RegisterDynamicPriorityLbPolicy(CoreConfiguration::Builder* builder);
 extern void RegisterOutlierDetectionLbPolicy(
     CoreConfiguration::Builder* builder);
 extern void RegisterWeightedTargetLbPolicy(CoreConfiguration::Builder* builder);
@@ -103,6 +104,7 @@ void BuildCoreConfiguration(CoreConfiguration::Builder* builder) {
   RegisterChttp2Transport(builder);
 #ifndef GRPC_MINIMAL_LB_POLICY
   RegisterPriorityLbPolicy(builder);
+  RegisterDynamicPriorityLbPolicy(builder);
   RegisterOutlierDetectionLbPolicy(builder);
   RegisterWeightedTargetLbPolicy(builder);
 #endif
