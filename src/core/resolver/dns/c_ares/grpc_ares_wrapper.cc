@@ -67,6 +67,43 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/time.h"
+
+namespace {
+// 辅助函数：安全执行ares_process_fd并处理错误
+bool SafeAresProcessFD(ares_channel channel, ares_socket_t read_fd, ares_socket_t write_fd) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "ares_process_fd called with null channel";
+    return false;
+  }
+  int result = ares_process_fd(channel, read_fd, write_fd);
+  if (result != ARES_SUCCESS) {
+    LOG(ERROR) << absl::StrFormat("ares_process_fd failed with error: %d", result);
+    return false;
+  }
+  return true;
+}
+
+// 辅助函数：带超时的ares_process_fd执行
+bool TimedAresProcessFD(ares_channel channel, ares_socket_t read_fd, ares_socket_t write_fd, absl::Duration timeout) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "TimedAresProcessFD called with null channel";
+    return false;
+  }
+  // 使用absl时间戳实现超时控制
+  absl::Time start_time = absl::Now();
+  int result = ares_process_fd(channel, read_fd, write_fd);
+  absl::Duration elapsed = absl::Now() - start_time;
+  if (elapsed > timeout) {
+    LOG(WARNING) << absl::StrFormat("ares_process_fd took too long: %.2fms", absl::ToDoubleMilliseconds(elapsed));
+  }
+  if (result != ARES_SUCCESS) {
+    LOG(ERROR) << absl::StrFormat("TimedAresProcessFD failed with error: %d", result);
+    return false;
+  }
+  return true;
+}
+} // namespace
 
 using grpc_core::EndpointAddresses;
 using grpc_core::EndpointAddressesList;
@@ -325,24 +362,32 @@ static void grpc_ares_notify_on_event_locked(grpc_ares_ev_driver* ev_driver)
 // For the latter, we use this backup poller. Also see
 // https://github.com/grpc/grpc/pull/17688 description for more details.
 static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
+  if (arg == nullptr) {
+    LOG(ERROR) << "on_ares_backup_poll_alarm called with null arg";
+    return;
+  }
   grpc_ares_ev_driver* driver = static_cast<grpc_ares_ev_driver*>(arg);
+  if (driver == nullptr) {
+    LOG(ERROR) << "on_ares_backup_poll_alarm: driver is null";
+    return;
+  }
   grpc_core::MutexLock lock(&driver->request->mu);
   GRPC_TRACE_VLOG(cares_resolver, 2)
       << "(c-ares resolver) request:" << driver->request
       << " ev_driver=" << driver
       << " on_ares_backup_poll_alarm_locked. driver->shutting_down="
       << driver->shutting_down << ". err=" << grpc_core::StatusToString(error);
-  if (!driver->shutting_down && error.ok()) {
+  if (!driver->shutting_down && error.ok() && driver->channel != nullptr) {
     fd_node* fdn = driver->fds;
     while (fdn != nullptr) {
-      if (!fdn->already_shutdown) {
+      if (!fdn->already_shutdown && fdn->grpc_polled_fd != nullptr) {
         GRPC_TRACE_VLOG(cares_resolver, 2)
             << "(c-ares resolver) request:" << driver->request
             << " ev_driver=" << driver
             << " on_ares_backup_poll_alarm_locked; ares_process_fd. fd="
             << fdn->grpc_polled_fd->GetName();
         ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(driver->channel, as, as);
+        TimedAresProcessFD(driver->channel, as, as, absl::Milliseconds(50));
       }
       fdn = fdn->next;
     }

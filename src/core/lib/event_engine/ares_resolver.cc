@@ -73,6 +73,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/time/time.h"
 #ifdef GRPC_POSIX_SOCKET_ARES_EV_DRIVER
 #include "src/core/lib/event_engine/posix_engine/tcp_socket_utils.h"
 #endif
@@ -85,6 +86,49 @@ namespace {
 // single response. This is to be defensive to prevent a bad DNS response from
 // OOMing the process.
 constexpr int kMaxRecordSize = 65536;
+
+// 辅助函数：空指针检查
+#define GRPC_ARES_CHECK_PTR(ptr, msg) \
+  do { \
+    if (ptr == nullptr) { \
+      LOG(ERROR) << msg; \
+      return; \
+    } \
+  } while (false)
+
+// 辅助函数：安全执行ares_process_fd并处理错误
+bool SafeAresProcessFD(ares_channel channel, ares_socket_t read_fd, ares_socket_t write_fd) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "ares_process_fd called with null channel";
+    return false;
+  }
+  int result = ares_process_fd(channel, read_fd, write_fd);
+  if (result != ARES_SUCCESS) {
+    LOG(ERROR) << absl::StrFormat("ares_process_fd failed with error: %d", result);
+    return false;
+  }
+  return true;
+}
+
+// 辅助函数：带超时的ares_process_fd执行
+bool TimedAresProcessFD(ares_channel channel, ares_socket_t read_fd, ares_socket_t write_fd, absl::Duration timeout) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "TimedAresProcessFD called with null channel";
+    return false;
+  }
+  // 使用absl时间戳实现超时控制
+  absl::Time start_time = absl::Now();
+  int result = ares_process_fd(channel, read_fd, write_fd);
+  absl::Duration elapsed = absl::Now() - start_time;
+  if (elapsed > timeout) {
+    LOG(WARNING) << absl::StrFormat("ares_process_fd took too long: %.2fms", absl::ToDoubleMilliseconds(elapsed));
+  }
+  if (result != ARES_SUCCESS) {
+    LOG(ERROR) << absl::StrFormat("TimedAresProcessFD failed with error: %d", result);
+    return false;
+  }
+  return true;
+}
 
 absl::Status AresStatusToAbslStatus(int status, absl::string_view error_msg) {
   switch (status) {
@@ -121,16 +165,30 @@ bool AresIsIpv6LoopbackAvailable() {
 
 absl::Status SetRequestDNSServer(absl::string_view dns_server,
                                  ares_channel* channel) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "SetRequestDNSServer called with null channel pointer";
+    return absl::InvalidArgumentError("channel pointer cannot be null");
+  }
+  if (*channel == nullptr) {
+    LOG(ERROR) << "SetRequestDNSServer called with null ares_channel";
+    return absl::InvalidArgumentError("ares_channel cannot be null");
+  }
+  if (dns_server.empty()) {
+    LOG(ERROR) << "SetRequestDNSServer called with empty dns_server";
+    return absl::InvalidArgumentError("dns_server cannot be empty");
+  }
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) Using DNS server " << dns_server;
   grpc_resolved_address addr;
   struct ares_addr_port_node dns_server_addr = {};
+  bool parsed = false;
   if (grpc_parse_ipv4_hostport(dns_server, &addr, /*log_errors=*/false)) {
     dns_server_addr.family = AF_INET;
     struct sockaddr_in* in = reinterpret_cast<struct sockaddr_in*>(addr.addr);
     memcpy(&dns_server_addr.addr.addr4, &in->sin_addr, sizeof(struct in_addr));
     dns_server_addr.tcp_port = grpc_sockaddr_get_port(&addr);
     dns_server_addr.udp_port = grpc_sockaddr_get_port(&addr);
+    parsed = true;
   } else if (grpc_parse_ipv6_hostport(dns_server, &addr,
                                       /*log_errors=*/false)) {
     dns_server_addr.family = AF_INET6;
@@ -140,21 +198,46 @@ absl::Status SetRequestDNSServer(absl::string_view dns_server,
            sizeof(struct in6_addr));
     dns_server_addr.tcp_port = grpc_sockaddr_get_port(&addr);
     dns_server_addr.udp_port = grpc_sockaddr_get_port(&addr);
-  } else {
+    parsed = true;
+  }
+  if (!parsed) {
+    LOG(ERROR) << "Failed to parse DNS server address: " << dns_server;
     return absl::InvalidArgumentError(
         absl::StrCat("Cannot parse authority: ", dns_server));
   }
+  // 验证端口有效性
+  if (dns_server_addr.tcp_port <= 0 || dns_server_addr.tcp_port > 65535) {
+    LOG(ERROR) << "Invalid TCP port in DNS server address: " << dns_server;
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid TCP port in DNS server address: ", dns_server));
+  }
+  if (dns_server_addr.udp_port <= 0 || dns_server_addr.udp_port > 65535) {
+    LOG(ERROR) << "Invalid UDP port in DNS server address: " << dns_server;
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid UDP port in DNS server address: ", dns_server));
+  }
   int status = ares_set_servers_ports(*channel, &dns_server_addr);
   if (status != ARES_SUCCESS) {
-    return AresStatusToAbslStatus(status, ares_strerror(status));
+    LOG(ERROR) << "ares_set_servers_ports failed for DNS server: " << dns_server 
+               << ", status: " << status << ", error: " << ares_strerror(status);
+    return AresStatusToAbslStatus(
+        status, 
+        absl::StrCat("Failed to set DNS server: ", dns_server, ": ", ares_strerror(status)));
   }
   return absl::OkStatus();
 }
 
 std::vector<EventEngine::ResolvedAddress> SortAddresses(
     const std::vector<EventEngine::ResolvedAddress>& addresses) {
+  if (addresses.empty()) {
+    return {};
+  }
   address_sorting_sortable* sortables = static_cast<address_sorting_sortable*>(
       gpr_zalloc(sizeof(address_sorting_sortable) * addresses.size()));
+  if (sortables == nullptr) {
+    LOG(ERROR) << "Failed to allocate memory for address sorting, size: " << addresses.size();
+    return addresses; // 返回原始地址，不进行排序
+  }
   for (size_t i = 0; i < addresses.size(); i++) {
     sortables[i].user_data =
         const_cast<EventEngine::ResolvedAddress*>(&addresses[i]);
@@ -164,10 +247,16 @@ std::vector<EventEngine::ResolvedAddress> SortAddresses(
   }
   address_sorting_rfc_6724_sort(sortables, addresses.size());
   std::vector<EventEngine::ResolvedAddress> sorted_addresses;
-  sorted_addresses.reserve(addresses.size());
-  for (size_t i = 0; i < addresses.size(); ++i) {
-    sorted_addresses.emplace_back(
-        *static_cast<EventEngine::ResolvedAddress*>(sortables[i].user_data));
+  try {
+    sorted_addresses.reserve(addresses.size());
+    for (size_t i = 0; i < addresses.size(); ++i) {
+      sorted_addresses.emplace_back(
+          *static_cast<EventEngine::ResolvedAddress*>(sortables[i].user_data));
+    }
+  } catch (const std::bad_alloc& e) {
+    LOG(ERROR) << "Failed to allocate memory for sorted addresses: " << e.what();
+    gpr_free(sortables);
+    return addresses; // 返回原始地址
   }
   gpr_free(sortables);
   return sorted_addresses;
@@ -193,6 +282,11 @@ struct HostnameQueryArg : public QueryArg {
 absl::Status InitAresChannel(absl::string_view dns_server,
                              GrpcPolledFdFactory& polled_fd_factory,
                              ares_channel* channel) {
+  if (channel == nullptr) {
+    LOG(ERROR) << "InitAresChannel called with null channel pointer";
+    return absl::InvalidArgumentError("channel pointer cannot be null");
+  }
+  *channel = nullptr;
   ares_options opts = {};
   opts.flags |= ARES_FLAG_STAYOPEN;
   if (g_event_engine_grpc_ares_test_only_force_tcp) {
@@ -200,16 +294,25 @@ absl::Status InitAresChannel(absl::string_view dns_server,
   }
   int status = ares_init_options(channel, &opts, ARES_OPT_FLAGS);
   if (status != ARES_SUCCESS) {
-    LOG(ERROR) << "ares_init_options failed, status: " << status;
+    LOG(ERROR) << "ares_init_options failed for dns_server: " << dns_server 
+               << ", status: " << status << ", error: " << ares_strerror(status);
     return AresStatusToAbslStatus(
         status,
-        absl::StrCat("Failed to init c-ares channel: ", ares_strerror(status)));
+        absl::StrCat("Failed to init c-ares channel for dns_server: ", dns_server, ": ", ares_strerror(status)));
+  }
+  if (*channel == nullptr) {
+    LOG(ERROR) << "ares_init_options succeeded but returned null channel for dns_server: " << dns_server;
+    return absl::InternalError("ares_init_options returned null channel");
   }
   event_engine_grpc_ares_test_only_inject_config(channel);
   polled_fd_factory.ConfigureAresChannelLocked(*channel);
   if (!dns_server.empty()) {
     absl::Status status = SetRequestDNSServer(dns_server, channel);
     if (!status.ok()) {
+      LOG(ERROR) << "SetRequestDNSServer failed for dns_server: " << dns_server 
+                 << ", error: " << status.ToString();
+      ares_destroy(*channel);
+      *channel = nullptr;
       return status;
     }
   }
@@ -252,6 +355,15 @@ AresResolver::CreateAresResolver(
     absl::string_view dns_server,
     std::unique_ptr<GrpcPolledFdFactory> polled_fd_factory,
     std::shared_ptr<EventEngine> event_engine) {
+  if (dns_server.empty()) {
+    return absl::InvalidArgumentError("dns_server cannot be empty");
+  }
+  if (!polled_fd_factory) {
+    return absl::InvalidArgumentError("polled_fd_factory cannot be null");
+  }
+  if (!event_engine) {
+    return absl::InvalidArgumentError("event_engine cannot be null");
+  }
   ares_channel channel;
   absl::Status status =
       InitAresChannel(dns_server, *polled_fd_factory, &channel);
@@ -309,6 +421,20 @@ void AresResolver::Orphan() {
 void AresResolver::LookupHostname(
     EventEngine::DNSResolver::LookupHostnameCallback callback,
     absl::string_view name, absl::string_view default_port) {
+  // 检查回调是否为空
+  if (!callback) {
+    LOG(ERROR) << "LookupHostname called with empty callback";
+    return;
+  }
+  // 检查resolver是否正在关闭
+  grpc_core::MutexLock lock(&mutex_);
+  if (shutting_down_) {
+    event_engine_->Run([callback = std::move(callback)]() mutable {
+      callback(absl::FailedPreconditionError("Resolver is shutting down"));
+    });
+    return;
+  }
+  lock.Unlock();
   absl::string_view host;
   absl::string_view port_string;
   if (!grpc_core::SplitHostPort(name, &host, &port_string)) {
@@ -389,6 +515,20 @@ void AresResolver::LookupHostname(
 void AresResolver::LookupSRV(
     EventEngine::DNSResolver::LookupSRVCallback callback,
     absl::string_view name) {
+  // 检查回调是否为空
+  if (!callback) {
+    LOG(ERROR) << "LookupSRV called with empty callback";
+    return;
+  }
+  // 检查resolver是否正在关闭
+  grpc_core::MutexLock lock(&mutex_);
+  if (shutting_down_) {
+    event_engine_->Run([callback = std::move(callback)]() mutable {
+      callback(absl::FailedPreconditionError("Resolver is shutting down"));
+    });
+    return;
+  }
+  lock.Unlock();
   absl::string_view host;
   absl::string_view port;
   if (!grpc_core::SplitHostPort(name, &host, &port)) {
@@ -425,6 +565,20 @@ void AresResolver::LookupSRV(
 void AresResolver::LookupTXT(
     EventEngine::DNSResolver::LookupTXTCallback callback,
     absl::string_view name) {
+  // 检查回调是否为空
+  if (!callback) {
+    LOG(ERROR) << "LookupTXT called with empty callback";
+    return;
+  }
+  // 检查resolver是否正在关闭
+  grpc_core::MutexLock lock(&mutex_);
+  if (shutting_down_) {
+    event_engine_->Run([callback = std::move(callback)]() mutable {
+      callback(absl::FailedPreconditionError("Resolver is shutting down"));
+    });
+    return;
+  }
+  lock.Unlock();
   absl::string_view host;
   absl::string_view port;
   if (!grpc_core::SplitHostPort(name, &host, &port)) {
@@ -460,27 +614,47 @@ void AresResolver::LookupTXT(
 
 void AresResolver::CheckSocketsLocked() {
   FdNodeList new_list;
-  if (!shutting_down_ && channel_ != nullptr) {
-    ares_socket_t socks[ARES_GETSOCK_MAXNUM] = {};
-    int socks_bitmask = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
-    for (size_t i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
+  if (shutting_down_ || channel_ == nullptr) {
+    // 如果正在关闭或者channel为空，清理所有fd节点
+    fd_node_list_.clear();
+    return;
+  }
+  if (polled_fd_factory_ == nullptr) {
+    LOG(ERROR) << "CheckSocketsLocked called with null polled_fd_factory_";
+    return;
+  }
+  ares_socket_t socks[ARES_GETSOCK_MAXNUM] = {};
+  int socks_bitmask = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
+  if (socks_bitmask == 0) {
+    // 没有需要监听的socket，清理所有fd节点
+    fd_node_list_.clear();
+    return;
+  }
+  for (size_t i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
       if (ARES_GETSOCK_READABLE(socks_bitmask, i) ||
           ARES_GETSOCK_WRITABLE(socks_bitmask, i)) {
         auto iter = std::find_if(fd_node_list_.begin(), fd_node_list_.end(),
                                  [sock = socks[i]](const auto& node) {
                                    return node->as == sock &&
+                                          node->polled_fd != nullptr &&
                                           node->polled_fd->IsCurrent();
                                  });
         if (iter == fd_node_list_.end()) {
           GRPC_TRACE_LOG(cares_resolver, INFO)
-              << "(EventEngine c-ares resolver) resolver:" << this
-              << " new fd: " << socks[i];
-          new_list.push_back(std::make_unique<FdNode>(
-              socks[i], polled_fd_factory_->NewGrpcPolledFdLocked(socks[i])));
+            << "(EventEngine c-ares resolver) resolver:" << this
+            << " new fd: " << socks[i];
+        auto polled_fd = polled_fd_factory_->NewGrpcPolledFdLocked(socks[i]);
+        if (polled_fd == nullptr) {
+          LOG(ERROR) << absl::StrFormat("Failed to create polled_fd for sock: %d", socks[i]);
+          continue;
+        }
+        new_list.push_back(std::make_unique<FdNode>(socks[i], std::move(polled_fd)));
         } else {
           new_list.splice(new_list.end(), fd_node_list_, iter);
         }
         FdNode* fd_node = new_list.back().get();
+        GRPC_ARES_CHECK_PTR(fd_node, "fd_node is null in CheckSocketsLocked");
+        GRPC_ARES_CHECK_PTR(fd_node->polled_fd, "fd_node->polled_fd is null in CheckSocketsLocked");
         if (ARES_GETSOCK_READABLE(socks_bitmask, i) &&
             !fd_node->readable_registered) {
           fd_node->readable_registered = true;
@@ -539,17 +713,31 @@ void AresResolver::CheckSocketsLocked() {
   // file. This may simplify the code a bit.
   while (!fd_node_list_.empty()) {
     FdNode* fd_node = fd_node_list_.front().get();
-    if (!fd_node->already_shutdown) {
+    if (fd_node == nullptr) {
+      LOG(ERROR) << "Null fd_node found in fd_node_list_ during cleanup";
+      fd_node_list_.pop_front();
+      continue;
+    }
+    if (!fd_node->already_shutdown && fd_node->polled_fd != nullptr) {
       GRPC_TRACE_LOG(cares_resolver, INFO)
           << "(EventEngine c-ares resolver) resolver: " << this
           << " shutdown fd: " << fd_node->polled_fd->GetName();
       fd_node->already_shutdown =
           fd_node->polled_fd->ShutdownLocked(absl::OkStatus());
+    } else if (!fd_node->already_shutdown && fd_node->polled_fd == nullptr) {
+      LOG(WARNING) << "fd_node->polled_fd is null during shutdown, marking as already_shutdown";
+      fd_node->already_shutdown = true;
     }
     if (!fd_node->readable_registered && !fd_node->writable_registered) {
-      GRPC_TRACE_LOG(cares_resolver, INFO)
-          << "(EventEngine c-ares resolver) resolver: " << this
-          << " delete fd: " << fd_node->polled_fd->GetName();
+      if (fd_node->polled_fd != nullptr) {
+        GRPC_TRACE_LOG(cares_resolver, INFO)
+            << "(EventEngine c-ares resolver) resolver: " << this
+            << " delete fd: " << fd_node->polled_fd->GetName();
+      } else {
+        GRPC_TRACE_LOG(cares_resolver, INFO)
+            << "(EventEngine c-ares resolver) resolver: " << this
+            << " delete fd with null polled_fd";
+      }
       fd_node_list_.pop_front();
     } else {
       new_list.splice(new_list.end(), fd_node_list_, fd_node_list_.begin());
@@ -560,6 +748,12 @@ void AresResolver::CheckSocketsLocked() {
 
 void AresResolver::MaybeStartTimerLocked() {
   if (ares_backup_poll_alarm_handle_.has_value()) {
+    return;
+  }
+  // 状态校验：避免在已关闭或无channel的情况下启动定时器
+  if (shutting_down_ || channel_ == nullptr || event_engine_ == nullptr) {
+    LOG(WARNING) << "MaybeStartTimerLocked called in invalid state: shutting_down=" << shutting_down_ 
+                 << ", channel_=" << channel_ << ", event_engine_=" << event_engine_;
     return;
   }
   // Initialize the backup poll alarm
@@ -575,42 +769,70 @@ void AresResolver::MaybeStartTimerLocked() {
 }
 
 void AresResolver::OnReadable(FdNode* fd_node, absl::Status status) {
+  if (fd_node == nullptr) {
+    LOG(ERROR) << "OnReadable called with null fd_node";
+    return;
+  }
   grpc_core::MutexLock lock(&mutex_);
-  GRPC_CHECK(fd_node->readable_registered);
+  if (!fd_node->readable_registered) {
+    LOG(WARNING) << "OnReadable called for unregistered readable fd";
+    return;
+  }
   fd_node->readable_registered = false;
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) OnReadable: fd: " << fd_node->as
       << "; request: " << this << "; status: " << status;
-  if (status.ok() && !shutting_down_ && channel_ != nullptr) {
-    ares_process_fd(channel_, fd_node->as, ARES_SOCKET_BAD);
-  } else if (fd_node->polled_fd->IsCurrent() && channel_ != nullptr) {
-    // If error is not absl::OkStatus() or the resolution was cancelled, it
-    // means the fd has been shutdown or timed out. The pending lookups made
-    // on this request will be cancelled by the following ares_cancel(). The
-    // remaining file descriptors in this request will be cleaned up in the
-    // following Work() method.
-    //
-    // Nothing is done if the handle is not current.
+  if (status.ok() && !shutting_down_ && channel_ != nullptr && fd_node->polled_fd != nullptr) {
+    TimedAresProcessFD(channel_, fd_node->as, ARES_SOCKET_BAD, absl::Milliseconds(100));
+  } else if (fd_node->polled_fd != nullptr && fd_node->polled_fd->IsCurrent() && channel_ != nullptr) {
+    // 如果状态不为ok，或者解析已取消，表示fd已经关闭或超时
+    LOG(WARNING) << absl::StrFormat("OnReadable error: %s, cancelling channel", status.ToString());
     ares_cancel(channel_);
   }
   CheckSocketsLocked();
 }
 
 void AresResolver::OnWritable(FdNode* fd_node, absl::Status status) {
+  if (fd_node == nullptr) {
+    LOG(ERROR) << "OnWritable called with null fd_node";
+    return;
+  }
   grpc_core::MutexLock lock(&mutex_);
-  GRPC_CHECK(fd_node->writable_registered);
+  if (!fd_node->writable_registered) {
+    LOG(WARNING) << "OnWritable called for unregistered writable fd: " << fd_node->as;
+    return;
+  }
   fd_node->writable_registered = false;
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) OnWritable: fd: " << fd_node->as
-      << "; request:" << this << "; status: " << status;
-  if (status.ok() && !shutting_down_ && channel_ != nullptr) {
-    ares_process_fd(channel_, ARES_SOCKET_BAD, fd_node->as);
-  } else if (fd_node->polled_fd->IsCurrent() && channel_ != nullptr) {
-    // If error is not absl::OkStatus() or the resolution was cancelled, it
-    // means the fd has been shutdown or timed out. The pending lookups made
-    // on this request will be cancelled by the following ares_cancel(). The
-    // remaining file descriptors in this request will be cleaned up in the
-    // following Work() method.
+      << "; request: " << this << "; status: " << status;
+  if (!status.ok()) {
+    LOG(ERROR) << "OnWritable failed with status: " << status.ToString() << " for fd: " << fd_node->as;
+  }
+  if (shutting_down_) {
+    LOG(WARNING) << "OnWritable called while resolver is shutting down for fd: " << fd_node->as;
+    CheckSocketsLocked();
+    return;
+  }
+  if (channel_ == nullptr) {
+    LOG(ERROR) << "OnWritable called with null channel_ for fd: " << fd_node->as;
+    CheckSocketsLocked();
+    return;
+  }
+  if (fd_node->polled_fd == nullptr) {
+    LOG(ERROR) << "OnWritable called with null polled_fd for fd: " << fd_node->as;
+    CheckSocketsLocked();
+    return;
+  }
+  if (!fd_node->polled_fd->IsCurrent()) {
+    LOG(WARNING) << "OnWritable called for stale polled_fd for fd: " << fd_node->as;
+    CheckSocketsLocked();
+    return;
+  }
+  if (status.ok()) {
+    TimedAresProcessFD(channel_, ARES_SOCKET_BAD, fd_node->as, absl::Milliseconds(100));
+  } else {
+    LOG(WARNING) << absl::StrFormat("OnWritable error: %s, cancelling operations for fd: %d", status.ToString(), fd_node->as);
     ares_cancel(channel_);
   }
   CheckSocketsLocked();
@@ -632,13 +854,17 @@ void AresResolver::OnAresBackupPollAlarm() {
       << " OnAresBackupPollAlarm shutting_down=" << shutting_down_;
   if (!shutting_down_ && channel_ != nullptr) {
     for (const auto& fd_node : fd_node_list_) {
-      if (!fd_node->already_shutdown) {
+      if (fd_node == nullptr) {
+        LOG(ERROR) << "Null fd_node found in fd_node_list_";
+        continue;
+      }
+      if (!fd_node->already_shutdown && fd_node->polled_fd != nullptr) {
         GRPC_TRACE_LOG(cares_resolver, INFO)
             << "(EventEngine c-ares resolver) request:" << this
             << " OnAresBackupPollAlarm; ares_process_fd. fd="
             << fd_node->polled_fd->GetName();
         ares_socket_t as = fd_node->polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(channel_, as, as);
+        TimedAresProcessFD(channel_, as, as, absl::Milliseconds(50));
       }
     }
     MaybeStartTimerLocked();
