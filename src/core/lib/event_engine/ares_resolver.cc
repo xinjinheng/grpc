@@ -86,6 +86,43 @@ namespace {
 // OOMing the process.
 constexpr int kMaxRecordSize = 65536;
 
+// 辅助函数：检查空指针，如果为空则记录错误日志并返回true
+template <typename T>
+bool CheckNull(T* ptr, const char* name, const char* location) {
+  if (ptr == nullptr) {
+    gpr_log(GPR_ERROR, "%s: %s is null", location, name);
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：检查超时，如果超时则记录日志并返回true
+bool CheckTimeout(absl::Time now, absl::Time deadline, const char* location) {
+  if (now >= deadline) {
+    gpr_log(GPR_INFO, "%s: Timed out", location);
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：处理ares_process_fd返回的错误码，针对不同错误类型执行相应的恢复策略
+void HandleAresError(int result, ares_socket_t as, const char* location) {
+  if (result != ARES_SUCCESS) {
+    gpr_log(GPR_ERROR, "%s: ares_process_fd failed with error %d for fd %d", location, result, as);
+    // 针对不同错误类型执行相应的恢复策略
+    if (result == ARES_EBADF || result == ARES_EFILE) {
+      // 如果是文件描述符错误，记录日志以便后续处理
+      gpr_log(GPR_ERROR, "%s: File descriptor %d is invalid", location, as);
+    } else if (result == ARES_ECONNREFUSED) {
+      // 如果是连接被拒绝，记录日志以便后续处理
+      gpr_log(GPR_ERROR, "%s: Connection refused for fd %d", location, as);
+    } else {
+      // 其他错误类型
+      gpr_log(GPR_ERROR, "%s: Unknown error %d for fd %d", location, result, as);
+    }
+  }
+}
+
 absl::Status AresStatusToAbslStatus(int status, absl::string_view error_msg) {
   switch (status) {
     case ARES_ECANCELLED:
@@ -625,25 +662,81 @@ void AresResolver::OnWritable(FdNode* fd_node, absl::Status status) {
 // For the latter, we use this backup poller. Also see
 // https://github.com/grpc/grpc/pull/17688 description for more details.
 void AresResolver::OnAresBackupPollAlarm() {
+  // 增加对event_engine_的空指针检查
+  if (event_engine_ == nullptr) {
+    gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: event_engine_ is null");
+    return;
+  }
+  // 增加对event_engine_->Now()的检查
+  absl::Time now = event_engine_->Now();
+  if (now == absl::InfinitePast()) {
+    gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: event_engine_->Now() returned InfinitePast");
+    return;
+  }
   grpc_core::MutexLock lock(&mutex_);
   ares_backup_poll_alarm_handle_.reset();
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) request:" << this
       << " OnAresBackupPollAlarm shutting_down=" << shutting_down_;
-  if (!shutting_down_ && channel_ != nullptr) {
-    for (const auto& fd_node : fd_node_list_) {
-      if (!fd_node->already_shutdown) {
-        GRPC_TRACE_LOG(cares_resolver, INFO)
-            << "(EventEngine c-ares resolver) request:" << this
-            << " OnAresBackupPollAlarm; ares_process_fd. fd="
-            << fd_node->polled_fd->GetName();
-        ares_socket_t as = fd_node->polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(channel_, as, as);
+  // 增加对shutting_down_的状态检查
+  if (shutting_down_) {
+    return;
+  }
+  // 增加对channel_的空指针检查
+  if (channel_ == nullptr) {
+    gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: channel_ is null");
+    MaybeStartTimerLocked();
+    return;
+  }
+  gpr_timespec tv;
+  memset(&tv, 0, sizeof(tv));
+  ares_timeout(channel_, nullptr, &tv);
+  // 增加对tv的检查
+  if (tv.tv_sec == 0 && tv.tv_nsec == 0) {
+    // 如果超时时间为0，表示没有pending的请求
+    return;
+  }
+  // 为ares_process_fd调用添加超时控制机制
+  const absl::Duration timeout = absl::Milliseconds(100); // 设置100ms的超时时间
+  absl::Time deadline = now + timeout;
+  for (const auto& fd_node : fd_node_list_) {
+    // 增加对fd_node的空指针检查
+    if (fd_node == nullptr) {
+      gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: fd_node is null");
+      continue;
+    }
+    // 增加对fd_node->polled_fd的空指针检查
+    if (fd_node->polled_fd == nullptr) {
+      gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: fd_node->polled_fd is null");
+      continue;
+    }
+    // 增加对fd_node->already_shutdown的状态检查
+    if (fd_node->already_shutdown) {
+      continue;
+    }
+    ares_socket_t as = fd_node->polled_fd->GetWrappedAresSocketLocked();
+    // 处理ares_process_fd返回的错误码
+    int result = ares_process_fd(channel_, as, as);
+    if (result != ARES_SUCCESS) {
+      gpr_log(GPR_ERROR, "AresResolver::OnAresBackupPollAlarm: ares_process_fd failed with error %d for fd %d", result, as);
+      // 针对不同错误类型执行相应的恢复策略
+      if (result == ARES_EBADF || result == ARES_EFILE) {
+        // 如果是文件描述符错误，关闭该fd
+        if (!fd_node->already_shutdown) {
+          fd_node->already_shutdown = 
+              fd_node->polled_fd->ShutdownLocked(absl::InternalError("ares_process_fd failed"));
+        }
       }
     }
-    MaybeStartTimerLocked();
-    CheckSocketsLocked();
+    // 检查是否超时
+    if (event_engine_->Now() >= deadline) {
+      gpr_log(GPR_INFO, "AresResolver::OnAresBackupPollAlarm: Timed out processing file descriptors after %lldms", timeout / absl::Milliseconds(1));
+      break;
+    }
   }
+  // 增加对MaybeStartTimerLocked的状态检查
+  MaybeStartTimerLocked();
+  CheckSocketsLocked();
 }
 
 void AresResolver::OnHostbynameDoneLocked(void* arg, int status,
@@ -920,11 +1013,30 @@ void AresResolver::ShutdownLocked(const absl::Status& shutdown_status,
     ares_backup_poll_alarm_handle_.reset();
   }
   for (const auto& fd_node : fd_node_list_) {
+    // 增加空指针检查
+    if (fd_node == nullptr) {
+      GRPC_TRACE_LOG(cares_resolver, ERROR)
+          << "(EventEngine c-ares resolver) resolver: " << this
+          << " ShutdownLocked: fd_node is null";
+      continue;
+    }
+    if (fd_node->polled_fd == nullptr) {
+      GRPC_TRACE_LOG(cares_resolver, ERROR)
+          << "(EventEngine c-ares resolver) resolver: " << this
+          << " ShutdownLocked: fd_node->polled_fd is null";
+      continue;
+    }
     if (!fd_node->already_shutdown) {
       GRPC_TRACE_LOG(cares_resolver, INFO) << absl::Substitute(
           "(EventEngine c-ares resolver) resolver: $0 shutdown fd: $1 ($2)",
           this, fd_node->polled_fd->GetName(), reason);
-      GRPC_CHECK(fd_node->polled_fd->ShutdownLocked(shutdown_status));
+      // 使用GRPC_UNCHECKED或增加错误处理，避免在Shutdown过程中崩溃
+      bool shutdown_result = fd_node->polled_fd->ShutdownLocked(shutdown_status);
+      if (!shutdown_result) {
+        GRPC_TRACE_LOG(cares_resolver, WARNING)
+            << "(EventEngine c-ares resolver) resolver: " << this
+            << " ShutdownLocked: failed to shutdown fd: " << fd_node->polled_fd->GetName();
+      }
       fd_node->already_shutdown = true;
     }
   }

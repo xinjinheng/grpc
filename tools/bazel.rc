@@ -6,7 +6,7 @@ common --enable_bzlmod=false
 
 # gRPC build will break under Bazel 8 because Bazel 8 disables workspace by default.
 # To prevent this, we've enabled workspace again until gRPC fully transitions to Bzlmod.
-common --enable_workspace=true
+# common --enable_workspace=true  # This option is only available in Bazel 8.0+
 
 # Bazel 8 needs this
 common --incompatible_disallow_empty_glob=false

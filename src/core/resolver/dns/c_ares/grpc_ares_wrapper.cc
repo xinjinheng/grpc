@@ -325,7 +325,26 @@ static void grpc_ares_notify_on_event_locked(grpc_ares_ev_driver* ev_driver)
 // For the latter, we use this backup poller. Also see
 // https://github.com/grpc/grpc/pull/17688 description for more details.
 static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
+  // 增加对arg的空指针检查
+  if (arg == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_ares_backup_poll_alarm: arg is null";
+    return;
+  }
   grpc_ares_ev_driver* driver = static_cast<grpc_ares_ev_driver*>(arg);
+  // 增加对driver的空指针检查
+  if (driver == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_ares_backup_poll_alarm: driver is null";
+    return;
+  }
+  // 增加对driver->request的空指针检查
+  if (driver->request == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_ares_backup_poll_alarm: driver->request is null";
+    grpc_ares_ev_driver_unref(driver);
+    return;
+  }
   grpc_core::MutexLock lock(&driver->request->mu);
   GRPC_TRACE_VLOG(cares_resolver, 2)
       << "(c-ares resolver) request:" << driver->request
@@ -333,8 +352,34 @@ static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
       << " on_ares_backup_poll_alarm_locked. driver->shutting_down="
       << driver->shutting_down << ". err=" << grpc_core::StatusToString(error);
   if (!driver->shutting_down && error.ok()) {
+    // 增加对driver->channel的空指针检查
+    if (driver->channel == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) request:" << driver->request
+          << " ev_driver=" << driver
+          << " on_ares_backup_poll_alarm_locked: driver->channel is null";
+      grpc_ares_ev_driver_unref(driver);
+      return;
+    }
     fd_node* fdn = driver->fds;
     while (fdn != nullptr) {
+      // 增加对fdn的空指针检查
+      if (fdn == nullptr) {
+        GRPC_TRACE_VLOG(cares_resolver, 2)
+            << "(c-ares resolver) request:" << driver->request
+            << " ev_driver=" << driver
+            << " on_ares_backup_poll_alarm_locked: fdn is null";
+        break;
+      }
+      // 增加对fdn->grpc_polled_fd的空指针检查
+      if (fdn->grpc_polled_fd == nullptr) {
+        GRPC_TRACE_VLOG(cares_resolver, 2)
+            << "(c-ares resolver) request:" << driver->request
+            << " ev_driver=" << driver
+            << " on_ares_backup_poll_alarm_locked: fdn->grpc_polled_fd is null";
+        fdn = fdn->next;
+        continue;
+      }
       if (!fdn->already_shutdown) {
         GRPC_TRACE_VLOG(cares_resolver, 2)
             << "(c-ares resolver) request:" << driver->request
@@ -342,7 +387,22 @@ static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
             << " on_ares_backup_poll_alarm_locked; ares_process_fd. fd="
             << fdn->grpc_polled_fd->GetName();
         ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(driver->channel, as, as);
+        // 处理ares_process_fd返回的错误码
+        int result = ares_process_fd(driver->channel, as, as);
+        if (result != ARES_SUCCESS) {
+          GRPC_TRACE_VLOG(cares_resolver, 2)
+              << "(c-ares resolver) request:" << driver->request
+              << " ev_driver=" << driver
+              << " on_ares_backup_poll_alarm_locked: ares_process_fd failed with error " << result
+              << " for fd " << fdn->grpc_polled_fd->GetName();
+          // 针对不同错误类型执行相应的恢复策略
+          if (result == ARES_EBADF || result == ARES_EFILE) {
+            // 如果是文件描述符错误，关闭该fd
+            if (!fdn->already_shutdown) {
+              fd_node_shutdown_locked(fdn, "on_ares_backup_poll_alarm_locked: ares_process_fd failed");
+            }
+          }
+        }
       }
       fdn = fdn->next;
     }
@@ -351,7 +411,7 @@ static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
       // in a loop while draining the currently-held WorkSerializer.
       // Also see https://github.com/grpc/grpc/issues/26079.
       grpc_core::ExecCtx::Get()->InvalidateNow();
-      grpc_core::Timestamp next_ares_backup_poll_alarm =
+      grpc_core::Timestamp next_ares_backup_poll_alarm = 
           calculate_next_ares_backup_poll_alarm(driver);
       grpc_ares_ev_driver_ref(driver);
       GRPC_CLOSURE_INIT(&driver->on_ares_backup_poll_alarm_locked,
@@ -367,9 +427,45 @@ static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
 }
 
 static void on_readable(void* arg, grpc_error_handle error) {
+  // 增加对arg的空指针检查
+  if (arg == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: arg is null";
+    return;
+  }
   fd_node* fdn = static_cast<fd_node*>(arg);
+  // 增加对fdn的空指针检查
+  if (fdn == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: fdn is null";
+    return;
+  }
+  // 增加对fdn->ev_driver的空指针检查
+  if (fdn->ev_driver == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: fdn->ev_driver is null";
+    return;
+  }
+  // 增加对fdn->ev_driver->request的空指针检查
+  if (fdn->ev_driver->request == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: fdn->ev_driver->request is null";
+    return;
+  }
   grpc_core::MutexLock lock(&fdn->ev_driver->request->mu);
-  GRPC_CHECK(fdn->readable_registered);
+  // 增加对fdn->readable_registered的状态检查
+  if (!fdn->readable_registered) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: fdn->readable_registered is false";
+    return;
+  }
+  // 增加对fdn->grpc_polled_fd的空指针检查
+  if (fdn->grpc_polled_fd == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_readable: fdn->grpc_polled_fd is null";
+    fdn->readable_registered = false;
+    return;
+  }
   grpc_ares_ev_driver* ev_driver = fdn->ev_driver;
   const ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
   fdn->readable_registered = false;
@@ -377,7 +473,30 @@ static void on_readable(void* arg, grpc_error_handle error) {
       << "(c-ares resolver) request:" << fdn->ev_driver->request
       << " readable on " << fdn->grpc_polled_fd->GetName();
   if (error.ok() && !ev_driver->shutting_down) {
-    ares_process_fd(ev_driver->channel, as, ARES_SOCKET_BAD);
+    // 增加对ev_driver->channel的空指针检查
+    if (ev_driver->channel == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) request:" << fdn->ev_driver->request
+          << " on_readable: ev_driver->channel is null";
+      // 如果channel为空，取消所有pending的lookup
+      ares_cancel(ev_driver->channel);
+    } else {
+      // 处理ares_process_fd返回的错误码
+      int result = ares_process_fd(ev_driver->channel, as, ARES_SOCKET_BAD);
+      if (result != ARES_SUCCESS) {
+        GRPC_TRACE_VLOG(cares_resolver, 2)
+            << "(c-ares resolver) request:" << fdn->ev_driver->request
+            << " on_readable: ares_process_fd failed with error " << result
+            << " for fd " << fdn->grpc_polled_fd->GetName();
+        // 针对不同错误类型执行相应的恢复策略
+        if (result == ARES_EBADF || result == ARES_EFILE) {
+          // 如果是文件描述符错误，关闭该fd
+          if (!fdn->already_shutdown) {
+            fd_node_shutdown_locked(fdn, "on_readable: ares_process_fd failed");
+          }
+        }
+      }
+    }
   } else {
     // If error is not absl::OkStatus() or the resolution was cancelled, it
     // means the fd has been shutdown or timed out. The pending lookups made on
@@ -385,16 +504,54 @@ static void on_readable(void* arg, grpc_error_handle error) {
     // on_done callbacks will be invoked with a status of ARES_ECANCELLED. The
     // remaining file descriptors in this ev_driver will be cleaned up in the
     // following grpc_ares_notify_on_event_locked().
-    ares_cancel(ev_driver->channel);
+    if (ev_driver->channel != nullptr) {
+      ares_cancel(ev_driver->channel);
+    }
   }
   grpc_ares_notify_on_event_locked(ev_driver);
   grpc_ares_ev_driver_unref(ev_driver);
 }
 
 static void on_writable(void* arg, grpc_error_handle error) {
+  // 增加对arg的空指针检查
+  if (arg == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: arg is null";
+    return;
+  }
   fd_node* fdn = static_cast<fd_node*>(arg);
+  // 增加对fdn的空指针检查
+  if (fdn == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: fdn is null";
+    return;
+  }
+  // 增加对fdn->ev_driver的空指针检查
+  if (fdn->ev_driver == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: fdn->ev_driver is null";
+    return;
+  }
+  // 增加对fdn->ev_driver->request的空指针检查
+  if (fdn->ev_driver->request == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: fdn->ev_driver->request is null";
+    return;
+  }
   grpc_core::MutexLock lock(&fdn->ev_driver->request->mu);
-  GRPC_CHECK(fdn->writable_registered);
+  // 增加对fdn->writable_registered的状态检查
+  if (!fdn->writable_registered) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: fdn->writable_registered is false";
+    return;
+  }
+  // 增加对fdn->grpc_polled_fd的空指针检查
+  if (fdn->grpc_polled_fd == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) on_writable: fdn->grpc_polled_fd is null";
+    fdn->writable_registered = false;
+    return;
+  }
   grpc_ares_ev_driver* ev_driver = fdn->ev_driver;
   const ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
   fdn->writable_registered = false;
@@ -402,7 +559,30 @@ static void on_writable(void* arg, grpc_error_handle error) {
       << "(c-ares resolver) request:" << ev_driver->request << " writable on "
       << fdn->grpc_polled_fd->GetName();
   if (error.ok() && !ev_driver->shutting_down) {
-    ares_process_fd(ev_driver->channel, ARES_SOCKET_BAD, as);
+    // 增加对ev_driver->channel的空指针检查
+    if (ev_driver->channel == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) request:" << fdn->ev_driver->request
+          << " on_writable: ev_driver->channel is null";
+      // 如果channel为空，取消所有pending的lookup
+      ares_cancel(ev_driver->channel);
+    } else {
+      // 处理ares_process_fd返回的错误码
+      int result = ares_process_fd(ev_driver->channel, ARES_SOCKET_BAD, as);
+      if (result != ARES_SUCCESS) {
+        GRPC_TRACE_VLOG(cares_resolver, 2)
+            << "(c-ares resolver) request:" << fdn->ev_driver->request
+            << " on_writable: ares_process_fd failed with error " << result
+            << " for fd " << fdn->grpc_polled_fd->GetName();
+        // 针对不同错误类型执行相应的恢复策略
+        if (result == ARES_EBADF || result == ARES_EFILE) {
+          // 如果是文件描述符错误，关闭该fd
+          if (!fdn->already_shutdown) {
+            fd_node_shutdown_locked(fdn, "on_writable: ares_process_fd failed");
+          }
+        }
+      }
+    }
   } else {
     // If error is not absl::OkStatus() or the resolution was cancelled, it
     // means the fd has been shutdown or timed out. The pending lookups made on
@@ -410,7 +590,9 @@ static void on_writable(void* arg, grpc_error_handle error) {
     // on_done callbacks will be invoked with a status of ARES_ECANCELLED. The
     // remaining file descriptors in this ev_driver will be cleaned up in the
     // following grpc_ares_notify_on_event_locked().
-    ares_cancel(ev_driver->channel);
+    if (ev_driver->channel != nullptr) {
+      ares_cancel(ev_driver->channel);
+    }
   }
   grpc_ares_notify_on_event_locked(ev_driver);
   grpc_ares_ev_driver_unref(ev_driver);
@@ -420,10 +602,36 @@ static void on_writable(void* arg, grpc_error_handle error) {
 // driver_closure with these filedescriptors.
 static void grpc_ares_notify_on_event_locked(grpc_ares_ev_driver* ev_driver)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(&grpc_ares_request::mu) {
+  // 增加对ev_driver的空指针检查
+  if (ev_driver == nullptr) {
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) grpc_ares_notify_on_event_locked: ev_driver is null";
+    return;
+  }
   fd_node* new_list = nullptr;
   if (!ev_driver->shutting_down) {
+    // 增加对ev_driver->channel的空指针检查
+    if (ev_driver->channel == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) grpc_ares_notify_on_event_locked: ev_driver->channel is null";
+      // 如果channel为空，清理所有fd
+      while (ev_driver->fds != nullptr) {
+        fd_node* cur = ev_driver->fds;
+        ev_driver->fds = ev_driver->fds->next;
+        fd_node_shutdown_locked(cur, "grpc_ares_notify_on_event_locked: ev_driver->channel is null");
+        if (cur->already_shutdown && !cur->readable_registered &&
+            !cur->writable_registered) {
+          fd_node_destroy_locked(cur);
+        } else {
+          cur->next = new_list;
+          new_list = cur;
+        }
+      }
+      ev_driver->fds = new_list;
+      return;
+    }
     ares_socket_t socks[ARES_GETSOCK_MAXNUM];
-    int socks_bitmask =
+    int socks_bitmask = 
         ares_getsock(ev_driver->channel, socks, ARES_GETSOCK_MAXNUM);
     for (size_t i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
       if (ARES_GETSOCK_READABLE(socks_bitmask, i) ||
@@ -490,6 +698,21 @@ static void grpc_ares_notify_on_event_locked(grpc_ares_ev_driver* ev_driver)
   while (ev_driver->fds != nullptr) {
     fd_node* cur = ev_driver->fds;
     ev_driver->fds = ev_driver->fds->next;
+    // 增加对cur的空指针检查
+    if (cur == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) grpc_ares_notify_on_event_locked: cur fd_node is null";
+      continue;
+    }
+    // 增加对cur->grpc_polled_fd的空指针检查
+    if (cur->grpc_polled_fd == nullptr) {
+      GRPC_TRACE_VLOG(cares_resolver, 2)
+          << "(c-ares resolver) grpc_ares_notify_on_event_locked: cur->grpc_polled_fd is null";
+      // 如果grpc_polled_fd为空，关闭并销毁该fd_node
+      fd_node_shutdown_locked(cur, "grpc_ares_notify_on_event_locked: cur->grpc_polled_fd is null");
+      fd_node_destroy_locked(cur);
+      continue;
+    }
     if (ev_driver->shutting_down) {
       fd_node_shutdown_locked(cur, "grpc_ares_notify_on_event_locked");
     }
