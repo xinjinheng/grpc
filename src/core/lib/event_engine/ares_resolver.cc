@@ -459,6 +459,19 @@ void AresResolver::LookupTXT(
 }
 
 void AresResolver::CheckSocketsLocked() {
+  // 在调用前添加状态校验
+  if (shutting_down_ || CheckNullptr(channel_, "channel_")) {
+    return;
+  }
+  
+  if (CheckNullptr(polled_fd_factory_, "polled_fd_factory_")) {
+    return;
+  }
+  
+  if (CheckNullptr(event_engine_, "event_engine_")) {
+    return;
+  }
+  
   FdNodeList new_list;
   if (!shutting_down_ && channel_ != nullptr) {
     ares_socket_t socks[ARES_GETSOCK_MAXNUM] = {};
@@ -481,6 +494,12 @@ void AresResolver::CheckSocketsLocked() {
           new_list.splice(new_list.end(), fd_node_list_, iter);
         }
         FdNode* fd_node = new_list.back().get();
+        if (CheckNullptr(fd_node, "fd_node")) {
+          continue;
+        }
+        if (CheckNullptr(fd_node->polled_fd.get(), "fd_node->polled_fd")) {
+          continue;
+        }
         if (ARES_GETSOCK_READABLE(socks_bitmask, i) &&
             !fd_node->readable_registered) {
           fd_node->readable_registered = true;
@@ -539,6 +558,14 @@ void AresResolver::CheckSocketsLocked() {
   // file. This may simplify the code a bit.
   while (!fd_node_list_.empty()) {
     FdNode* fd_node = fd_node_list_.front().get();
+    if (CheckNullptr(fd_node, "fd_node")) {
+      fd_node_list_.pop_front();
+      continue;
+    }
+    if (CheckNullptr(fd_node->polled_fd.get(), "fd_node->polled_fd")) {
+      fd_node_list_.pop_front();
+      continue;
+    }
     if (!fd_node->already_shutdown) {
       GRPC_TRACE_LOG(cares_resolver, INFO)
           << "(EventEngine c-ares resolver) resolver: " << this
@@ -559,14 +586,29 @@ void AresResolver::CheckSocketsLocked() {
 }
 
 void AresResolver::MaybeStartTimerLocked() {
+  // 在调用前添加状态校验
+  if (shutting_down_ || CheckNullptr(channel_, "channel_")) {
+    return;
+  }
+  
   if (ares_backup_poll_alarm_handle_.has_value()) {
     return;
   }
+  
   // Initialize the backup poll alarm
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) request:" << this
       << " MaybeStartTimerLocked next ares process poll time in "
       << Milliseconds(kAresBackupPollAlarmDuration) << " ms";
+  
+  if (CheckNullptr(event_engine_, "event_engine_")) {
+    return;
+  }
+  
+  if (CheckNullptr(polled_fd_factory_, "polled_fd_factory_")) {
+    return;
+  }
+  
   ares_backup_poll_alarm_handle_ = event_engine_->RunAfter(
       kAresBackupPollAlarmDuration,
       [self = Ref(DEBUG_LOCATION, "MaybeStartTimerLocked")]() {
@@ -624,23 +666,78 @@ void AresResolver::OnWritable(FdNode* fd_node, absl::Status status) {
 //   b) when some time has passed without fd events having happened
 // For the latter, we use this backup poller. Also see
 // https://github.com/grpc/grpc/pull/17688 description for more details.
+// 辅助函数：空指针检查
+static bool CheckNullptr(const void* ptr, const char* name) {
+  if (ptr == nullptr) {
+    LOG(ERROR) << "Null pointer detected: " << name;
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：超时控制
+static bool CheckTimeout(absl::Time start_time, absl::Duration timeout) {
+  absl::Time now = absl::Now();
+  if (now - start_time > timeout) {
+    LOG(ERROR) << "Operation timed out after " << absl::FormatDuration(timeout);
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：错误处理
+static void HandleAresError(int status, const char* operation) {
+  if (status != ARES_SUCCESS) {
+    LOG(ERROR) << "c-ares operation failed (" << operation << "): " << ares_strerror(status);
+  }
+}
+
 void AresResolver::OnAresBackupPollAlarm() {
   grpc_core::MutexLock lock(&mutex_);
   ares_backup_poll_alarm_handle_.reset();
   GRPC_TRACE_LOG(cares_resolver, INFO)
       << "(EventEngine c-ares resolver) request:" << this
       << " OnAresBackupPollAlarm shutting_down=" << shutting_down_;
-  if (!shutting_down_ && channel_ != nullptr) {
-    for (const auto& fd_node : fd_node_list_) {
-      if (!fd_node->already_shutdown) {
-        GRPC_TRACE_LOG(cares_resolver, INFO)
-            << "(EventEngine c-ares resolver) request:" << this
-            << " OnAresBackupPollAlarm; ares_process_fd. fd="
-            << fd_node->polled_fd->GetName();
-        ares_socket_t as = fd_node->polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(channel_, as, as);
-      }
+  
+  if (shutting_down_ || CheckNullptr(channel_, "channel_")) {
+    return;
+  }
+  
+  absl::Time start_time = absl::Now();
+  const absl::Duration timeout = absl::Milliseconds(100); // 100ms 超时控制
+  
+  for (const auto& fd_node : fd_node_list_) {
+    if (CheckNullptr(fd_node.get(), "fd_node")) {
+      continue;
     }
+    
+    if (fd_node->already_shutdown) {
+      continue;
+    }
+    
+    if (CheckNullptr(fd_node->polled_fd.get(), "fd_node->polled_fd")) {
+      continue;
+    }
+    
+    GRPC_TRACE_LOG(cares_resolver, INFO)
+        << "(EventEngine c-ares resolver) request:" << this
+        << " OnAresBackupPollAlarm; ares_process_fd. fd="
+        << fd_node->polled_fd->GetName();
+    
+    ares_socket_t as = fd_node->polled_fd->GetWrappedAresSocketLocked();
+    
+    // 添加超时控制
+    if (CheckTimeout(start_time, timeout)) {
+      LOG(WARNING) << "aress_process_fd operation taking too long, skipping remaining fds";
+      break;
+    }
+    
+    int status = ares_process_fd(channel_, as, as);
+    HandleAresError(status, "ares_process_fd");
+  }
+  
+  // 在调用前添加状态校验
+  if (!shutting_down_ && channel_ != nullptr) {
     MaybeStartTimerLocked();
     CheckSocketsLocked();
   }

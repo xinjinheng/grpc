@@ -118,6 +118,9 @@ struct grpc_ares_ev_driver {
   /// Owned by the ev_driver. Creates new GrpcPolledFd's
   std::unique_ptr<grpc_core::GrpcPolledFdFactory> polled_fd_factory
       ABSL_GUARDED_BY(&grpc_ares_request::mu);
+  /// Event engine for handling asynchronous operations
+  std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine
+      ABSL_GUARDED_BY(&grpc_ares_request::mu);
   /// query timeout in milliseconds
   int query_timeout_ms ABSL_GUARDED_BY(&grpc_ares_request::mu);
   /// alarm to cancel active queries
@@ -324,45 +327,128 @@ static void grpc_ares_notify_on_event_locked(grpc_ares_ev_driver* ev_driver)
 //   b) when some time has passed without fd events having happened
 // For the latter, we use this backup poller. Also see
 // https://github.com/grpc/grpc/pull/17688 description for more details.
+// 辅助函数：空指针检查
+static bool CheckNullptr(const void* ptr, const char* name) {
+  if (ptr == nullptr) {
+    LOG(ERROR) << "Null pointer detected: " << name;
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：超时控制
+static bool CheckTimeout(absl::Time start_time, absl::Duration timeout) {
+  absl::Time now = absl::Now();
+  if (now - start_time > timeout) {
+    LOG(ERROR) << "Operation timed out after " << absl::FormatDuration(timeout);
+    return true;
+  }
+  return false;
+}
+
+// 辅助函数：错误处理
+static void HandleAresError(int status, const char* operation) {
+  if (status != ARES_SUCCESS) {
+    LOG(ERROR) << "c-ares operation failed (" << operation << "): " << ares_strerror(status);
+  }
+}
+
 static void on_ares_backup_poll_alarm(void* arg, grpc_error_handle error) {
+  if (CheckNullptr(arg, "driver")) {
+    return;
+  }
+  
   grpc_ares_ev_driver* driver = static_cast<grpc_ares_ev_driver*>(arg);
+  
+  if (CheckNullptr(driver->request, "driver->request")) {
+    grpc_ares_ev_driver_unref(driver);
+    return;
+  }
+  
+  if (CheckNullptr(driver->channel, "driver->channel")) {
+    grpc_ares_ev_driver_unref(driver);
+    return;
+  }
+  
+  if (CheckNullptr(driver->polled_fd_factory, "driver->polled_fd_factory")) {
+    grpc_ares_ev_driver_unref(driver);
+    return;
+  }
+  
+  if (CheckNullptr(driver->event_engine, "driver->event_engine")) {
+    grpc_ares_ev_driver_unref(driver);
+    return;
+  }
+  
   grpc_core::MutexLock lock(&driver->request->mu);
   GRPC_TRACE_VLOG(cares_resolver, 2)
       << "(c-ares resolver) request:" << driver->request
       << " ev_driver=" << driver
       << " on_ares_backup_poll_alarm_locked. driver->shutting_down="
       << driver->shutting_down << ". err=" << grpc_core::StatusToString(error);
-  if (!driver->shutting_down && error.ok()) {
-    fd_node* fdn = driver->fds;
-    while (fdn != nullptr) {
-      if (!fdn->already_shutdown) {
-        GRPC_TRACE_VLOG(cares_resolver, 2)
-            << "(c-ares resolver) request:" << driver->request
-            << " ev_driver=" << driver
-            << " on_ares_backup_poll_alarm_locked; ares_process_fd. fd="
-            << fdn->grpc_polled_fd->GetName();
-        ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
-        ares_process_fd(driver->channel, as, as);
-      }
-      fdn = fdn->next;
-    }
-    if (!driver->shutting_down) {
-      // InvalidateNow to avoid getting stuck re-initializing this timer
-      // in a loop while draining the currently-held WorkSerializer.
-      // Also see https://github.com/grpc/grpc/issues/26079.
-      grpc_core::ExecCtx::Get()->InvalidateNow();
-      grpc_core::Timestamp next_ares_backup_poll_alarm =
-          calculate_next_ares_backup_poll_alarm(driver);
-      grpc_ares_ev_driver_ref(driver);
-      GRPC_CLOSURE_INIT(&driver->on_ares_backup_poll_alarm_locked,
-                        on_ares_backup_poll_alarm, driver,
-                        grpc_schedule_on_exec_ctx);
-      grpc_timer_init(&driver->ares_backup_poll_alarm,
-                      next_ares_backup_poll_alarm,
-                      &driver->on_ares_backup_poll_alarm_locked);
-    }
-    grpc_ares_notify_on_event_locked(driver);
+  
+  if (driver->shutting_down || !error.ok()) {
+    grpc_ares_ev_driver_unref(driver);
+    return;
   }
+  
+  absl::Time start_time = absl::Now();
+  const absl::Duration timeout = absl::Milliseconds(100); // 100ms 超时控制
+  
+  fd_node* fdn = driver->fds;
+  while (fdn != nullptr) {
+    if (CheckNullptr(fdn, "fdn")) {
+      fdn = fdn->next;
+      continue;
+    }
+    
+    if (fdn->already_shutdown) {
+      fdn = fdn->next;
+      continue;
+    }
+    
+    if (CheckNullptr(fdn->grpc_polled_fd, "fdn->grpc_polled_fd")) {
+      fdn = fdn->next;
+      continue;
+    }
+    
+    GRPC_TRACE_VLOG(cares_resolver, 2)
+        << "(c-ares resolver) request:" << driver->request
+        << " ev_driver=" << driver
+        << " on_ares_backup_poll_alarm_locked; ares_process_fd. fd="
+        << fdn->grpc_polled_fd->GetName();
+    
+    ares_socket_t as = fdn->grpc_polled_fd->GetWrappedAresSocketLocked();
+    
+    // 添加超时控制
+    if (CheckTimeout(start_time, timeout)) {
+      LOG(WARNING) << "aress_process_fd operation taking too long, skipping remaining fds";
+      break;
+    }
+    
+    int status = ares_process_fd(driver->channel, as, as);
+    HandleAresError(status, "ares_process_fd");
+    
+    fdn = fdn->next;
+  }
+  
+  if (!driver->shutting_down) {
+    // InvalidateNow to avoid getting stuck re-initializing this timer
+    // in a loop while draining the currently-held WorkSerializer.
+    // Also see https://github.com/grpc/grpc/issues/26079.
+    grpc_core::ExecCtx::Get()->InvalidateNow();
+    grpc_core::Timestamp next_ares_backup_poll_alarm =
+        calculate_next_ares_backup_poll_alarm(driver);
+    grpc_ares_ev_driver_ref(driver);
+    GRPC_CLOSURE_INIT(&driver->on_ares_backup_poll_alarm_locked,
+                      on_ares_backup_poll_alarm, driver,
+                      grpc_schedule_on_exec_ctx);
+    grpc_timer_init(&driver->ares_backup_poll_alarm,
+                    next_ares_backup_poll_alarm,
+                    &driver->on_ares_backup_poll_alarm_locked);
+  }
+  
+  grpc_ares_notify_on_event_locked(driver);
   grpc_ares_ev_driver_unref(driver);
 }
 
@@ -544,7 +630,8 @@ bool g_grpc_ares_test_only_force_tcp = false;
 
 grpc_error_handle grpc_ares_ev_driver_create_locked(
     grpc_ares_ev_driver** ev_driver, grpc_pollset_set* pollset_set,
-    int query_timeout_ms, grpc_ares_request* request)
+    int query_timeout_ms, grpc_ares_request* request,
+    std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(request->mu) {
   *ev_driver = new grpc_ares_ev_driver(request);
   ares_options opts;
@@ -571,6 +658,7 @@ grpc_error_handle grpc_ares_ev_driver_create_locked(
       grpc_core::NewGrpcPolledFdFactory(&(*ev_driver)->request->mu);
   (*ev_driver)
       ->polled_fd_factory->ConfigureAresChannelLocked((*ev_driver)->channel);
+  (*ev_driver)->event_engine = std::move(event_engine);
   (*ev_driver)->query_timeout_ms = query_timeout_ms;
   return absl::OkStatus();
 }
